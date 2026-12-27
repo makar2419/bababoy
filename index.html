@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>для тебя</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#1c0b14}
+  canvas{position:fixed;left:0;top:0;width:100%;height:100%;display:block;touch-action:none}
+  #title{position:fixed;top:calc(18px + env(safe-area-inset-top));left:0;right:0;text-align:center;color:#d9c3cb;font:16px system-ui,sans-serif;white-space:pre}
+</style>
+</head>
+<body>
+<canvas id="back"></canvas>
+<canvas id="rose"></canvas>
+<div id="title"></div>
+<script>
+// ===== НАСТРОЙКИ: меняй под себя =====
+const WORD  = "для тебя ";   // из этой надписи состоит вся роза
+const TITLE = "для тебя:";   // надпись сверху
+const BREAK = 10.6;           // на какой секунде роза начинает рассыпаться
+const END   = 13.4;            // к этой секунде исчезает полностью
+const PAUSE = 0.6;           // пауза перед повтором
+// =====================================
+
+const tg = window.Telegram && Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); if (tg.disableVerticalSwipes) tg.disableVerticalSwipes(); try { tg.setHeaderColor('#1c0b14'); tg.setBackgroundColor('#1c0b14'); } catch(e){} }
+
+const back = document.getElementById('back'), ctx = back.getContext('2d');
+const front = document.getElementById('rose');
+const gl = front.getContext('webgl', {premultipliedAlpha:true, antialias:false});
+
+// палитра от тёмно-бордового до почти белого
+const STOPS = [[52,8,22],[92,14,32],[142,24,46],[186,38,60],[206,98,104],[232,188,180]];
+const SHADES = 24;
+function colorAt(k){
+  const p = k/(SHADES-1)*(STOPS.length-1), i = Math.min(STOPS.length-2, p|0), f = p-i;
+  return STOPS[i].map((c,j)=>Math.round(c+(STOPS[i+1][j]-c)*f));
+}
+
+// слои: сколько лепестков, длина, ширина, подъём лепестка
+const LAYERS = [
+  [3, .36, .27, 1.34],
+  [4, .54, .39, 1.12],
+  [5, .73, .47, 0.84],
+  [5, .92, .55, 0.54],
+  [6, 1.08,.55, 0.30],
+];
+
+// ---------- проход 1: лепестки рисуются в маленькую картинку «1 пиксель = 1 буква» ----------
+const VS1 = `
+attribute vec2 uv;
+uniform float layer, idx, len, wid, lift0, bloom, yaw, scale, CY, CELL, CH;
+uniform float pitch, open;
+uniform vec2 size, grid;
+varying float shade, light, dp;
+vec3 petal(float u, float v){
+  float phi = 6.2832*idx/uCount + layer*0.75 + (1.0-bloom)*layer*0.25;
+  float a = mix(0.06, lift0, bloom) - 0.22*bloom*u*u*u - open*0.04*layer*u;
+  float t = (u-0.62)/0.385;
+  float shape = u < 0.62 ? 0.22 + 0.78*sin(u/0.62*1.5708) : sqrt(max(0.0, 1.0-t*t));
+  float w = wid*shape*(0.48 + 0.52*smoothstep(0.25, 0.95, bloom));
+  float lift = 0.44*w*v*v;
+  float r = 0.02 + u*len*cos(a) - lift*sin(a)*0.4;
+  float y = u*len*sin(a) + lift - layer*0.07 + 0.016*sin(v*4.0+idx*2.0+layer)*u*u;
+  float s = v*w;
+  return vec3(r*cos(phi) - s*sin(phi), y, r*sin(phi) + s*cos(phi));
+}
+void main(){
+  float u = uv.x, v = uv.y;
+  vec3 p = petal(u,v);
+  float cy = cos(yaw), sn = sin(yaw), cp = cos(pitch), sp = sin(pitch);
+  float x = p.x*cy - p.z*sn, z = p.x*sn + p.z*cy;
+  float depth = p.y*cp + z*sp + idx*0.004;
+  float pr = 1.0/(1.0 - 0.18*depth*smoothstep(0.52, 0.86, pitch));
+  float gx = (size.x*0.5 + x*scale*pr)/CELL;
+  float gy = (CY - (p.y*sp - z*cp)*scale*pr)/CH;
+  gl_Position = vec4(gx/grid.x*2.0-1.0, 1.0-gy/grid.y*2.0, -depth*0.4, 1.0);
+
+  float u0 = min(u, 0.97);
+  vec3 q = petal(u0,v);
+  vec3 n = normalize(cross(petal(u0+0.02,v)-q, petal(u0,v+0.04)-q));
+  if (n.y < 0.0) n = -n;
+  float rx = n.x*cy - n.z*sn, rz = n.x*sn + n.z*cy;
+  float diff = max(0.0, -0.64*rx + 0.62*n.y - 0.45*rz);
+  float lit = clamp(0.5 - x*0.55 + z*0.15, 0.0, 1.0);
+  shade = 0.08 + 0.46*u*u + 0.18*diff*diff + 0.12*lit;
+  light = lit;
+  dp = clamp(depth*0.5+0.5, 0.0, 1.0);
+}`;
+const FS1 = `
+precision highp float;
+uniform float layer, idx;
+varying float shade, light, dp;
+varying vec2 st;
+void main(){ gl_FragColor = vec4(shade, st.x, st.y, 1.0); }`;
+
+// ---------- проход 2: каждая клетка превращается в букву нужного цвета ----------
+const VS2 = `attribute vec2 pos; void main(){ gl_Position = vec4(pos,0.0,1.0); }`;
+const FS2 = `
+precision highp float;
+uniform sampler2D cells, atlas;
+uniform vec2 grid, cellPx, center;
+uniform float screenH, letters, shades, alpha, seed, dotR, dotR0, dpr;
+uniform vec3 taps[4];
+void main(){
+  vec2 px = vec2(gl_FragCoord.x, screenH - gl_FragCoord.y);
+  float crest = 0.0;
+  vec2 shift = vec2(0.0);
+  for (int i=0;i<4;i++){
+    float age = taps[i].z;
+    if (age < 0.0) continue;
+    vec2 dv = px - taps[i].xy;
+    float dist = length(dv)/dpr;
+    float x = dist - age*150.0;
+    float w = exp(-x*x/140.0)*(1.0 - smoothstep(1.0, 2.0, age));
+    shift += dv/max(length(dv), 1.0)*w*4.0*dpr;
+    crest += w;
+  }
+  px += shift;
+  vec2 c = floor(px/cellPx);
+  vec2 at = vec2((c.x+0.5)/grid.x, 1.0-(c.y+0.5)/grid.y);
+  vec4 d = texture2D(cells, at);
+  vec4 col = vec4(0.0);
+  if (d.a > 0.5) {
+    float occ = 0.0;
+    for (int i=0;i<16;i++){
+      float a = float(i)*0.7854 + (i<8 ? 0.0 : 0.39);
+      float far = i<8 ? 1.4 : 3.6;
+      vec4 o = texture2D(cells, at + floor(vec2(cos(a),sin(a))*far+0.5)/grid);
+      if (o.a > 0.5 && abs(o.g-d.g) > 0.002 && o.b > d.b + 0.002) occ += i<8 ? 0.21 : 0.09;
+    }
+    // тень, падающая от верхних лепестков вниз и вправо
+    vec4 up = texture2D(cells, at + vec2(-3.0, 4.0)/grid);
+    if (up.a > 0.5 && abs(up.g-d.g) > 0.002 && up.b > d.b + 0.01) occ += 0.3;
+    float shadow = 1.0 - min(occ, 0.80);
+    // общий объём: свет сверху слева, край в тени
+    vec2 rel = (px - center)/(dotR0*1.15);
+    shadow *= clamp(1.14 - 0.20*(rel.x + rel.y) - 0.12*dot(rel,rel), 0.66, 1.26);
+    float k = floor(clamp(d.r*shadow, 0.0, 1.0)*(shades-1.0));
+    float ch = mod(c.x + c.y*3.0, letters);
+    vec2 in_ = fract(px/cellPx);
+    col = texture2D(atlas, vec2((ch+in_.x)/letters, (k+in_.y)/shades));
+  }
+  // мягкое свечение вокруг
+  float glow = 0.0;
+  for (int i=0;i<8;i++){
+    float a = float(i)*0.7854;
+    glow += texture2D(cells, at + vec2(cos(a),sin(a))*2.2/grid).a;
+  }
+  if (d.a < 0.5) {
+    float sd = 0.0;
+    for (int i=0;i<8;i++){
+      float a = float(i)*0.7854;
+      sd += texture2D(cells, at + (vec2(-4.0, 6.0) + vec2(cos(a),sin(a))*4.0)/grid).a;
+    }
+    col = vec4(0.03,0.0,0.01,1.0)*sd/8.0*0.6;
+  }
+  col.rgb += vec3(0.45,0.04,0.12)*glow/8.0*0.28;
+  col.a = max(col.a, glow/8.0*0.18);
+  col.rgb = mix(col.rgb, vec3(1.0,0.95,0.94)*col.a, clamp(crest,0.0,1.0)*0.6);
+  gl_FragColor = col*alpha;
+}`;
+
+function program(vs, fs){
+  const p = gl.createProgram();
+  for (const [type,src] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){
+    const s = gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+    gl.attachShader(p,s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) console.error(gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i=0;i<gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);i++){
+    const name = gl.getActiveUniform(p,i).name; u[name] = gl.getUniformLocation(p,name);
+  }
+  return {p,u};
+}
+
+// сетка одного лепестка
+const NU = 40, NV = 24, verts = [], inds = [];
+for (let a=0;a<=NU;a++) for (let b=0;b<=NV;b++) verts.push(a/NU, b/NV*2-1);
+for (let a=0;a<NU;a++) for (let b=0;b<NV;b++){
+  const i = a*(NV+1)+b, j = i+NV+1;
+  inds.push(i,j,i+1, i+1,j,j+1);
+}
+
+// в шейдеры добавляем узор, светлый край и тонкий контур
+const vs1 = VS1.replace('varying float shade, light, dp;', 'varying float shade, light, dp;\nuniform float uCount;\nvarying vec2 st;')
+               .replace('float u = uv.x, v = uv.y;', 'float u = uv.x, v = uv.y;\n  st = vec2(u, v*0.5+0.5);');
+const fs1 = FS1.replace('void main(){ gl_FragColor = vec4(shade, st.x, st.y, 1.0); }', `
+void main(){
+  float u = st.x, v = st.y*2.0-1.0;
+  float edge = abs(v);
+  if (u > 0.62) edge = max(edge, length(vec2((u-0.62)/0.38, v)));
+  float sh = shade + 0.09*sin(u*17.0+idx*3.0+layer)*sin(v*9.0+idx);
+  sh += (0.14 + 0.34*light*light)*smoothstep(0.55, 0.90, edge)*smoothstep(0.3, 0.7, u);
+  if (edge > 0.90 && u > 0.25) sh = 0.10;
+  gl_FragColor = vec4(sh, (layer*8.0+idx)/255.0, dp, 1.0);
+}`);
+
+const P1 = program(vs1, fs1), P2 = program(VS2, FS2);
+const buf = (target, data) => { const b = gl.createBuffer(); gl.bindBuffer(target,b); gl.bufferData(target,data,gl.STATIC_DRAW); return b; };
+const vbo = buf(gl.ARRAY_BUFFER, new Float32Array(verts));
+const ibo = buf(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(inds));
+const quad = buf(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]));
+
+function texture(filter){
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D,t);
+  for (const [k,v] of [[gl.TEXTURE_MIN_FILTER,filter],[gl.TEXTURE_MAG_FILTER,filter],
+                       [gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])
+    gl.texParameteri(gl.TEXTURE_2D,k,v);
+  return t;
+}
+const cellTex = texture(gl.NEAREST), atlasTex = texture(gl.NEAREST);
+const shotTex = texture(gl.NEAREST), shotFbo = gl.createFramebuffer();
+const fbo = gl.createFramebuffer(), depthBuf = gl.createRenderbuffer();
+
+let broken = false, partCount = 0;
+let W, H, DPR, cw, ch, CELL, CH, cols, rows, R, CY, bg;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio||1, 3);
+  W = innerWidth; H = innerHeight;
+  back.width = front.width = Math.round(W*DPR); back.height = front.height = Math.round(H*DPR);
+  cw = Math.round(Math.max(4.3, Math.min(5.4, W/88))*DPR); ch = Math.round(cw*1.35);
+  CELL = cw/DPR; CH = ch/DPR;
+  cols = Math.ceil(front.width/cw); rows = Math.ceil(front.height/ch);
+  R = Math.min(W*0.41, H*0.275); CY = H*0.41;
+
+  // буквы всех оттенков
+  const word = [...WORD], a = document.createElement('canvas');
+  a.width = cw*word.length; a.height = ch*SHADES;
+  const x = a.getContext('2d');
+  x.font = `bold ${Math.round(ch*1.15)}px monospace`; x.textAlign='center'; x.textBaseline='middle';
+  for (let k=0;k<SHADES;k++){
+    const [r,g,b] = colorAt(k);
+    word.forEach((letter,j)=>{
+      x.save(); x.beginPath(); x.rect(j*cw, k*ch, cw, ch); x.clip();
+      x.fillStyle = `rgba(${r},${g},${b},0.9)`; x.fillRect(j*cw, k*ch, cw, Math.round(ch*0.86));
+      const m = 0.08+0.55*Math.pow(k/(SHADES-1),2); x.fillStyle = `rgb(${r+(255-r)*m+22|0},${g+(225-g)*m|0},${b+(220-b)*m|0})`;
+      x.fillText(letter, j*cw+cw/2, k*ch+ch/2);
+      x.restore();
+    });
+  }
+  gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,a);
+
+  gl.bindTexture(gl.TEXTURE_2D, cellTex);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,cols,rows,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, depthBuf);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, cols, rows);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, cellTex, 0);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthBuf);
+
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, shotTex);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,front.width,front.height,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shotFbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, shotTex, 0);
+  broken = false;
+
+  bg = document.createElement('canvas'); bg.width = back.width; bg.height = back.height;
+  const y = bg.getContext('2d'); y.scale(DPR,DPR);
+  const g = y.createRadialGradient(W/2,CY,0,W/2,CY,Math.max(W,H)*0.65);
+  g.addColorStop(0,'#481022'); g.addColorStop(1,'#150710');
+  y.fillStyle = g; y.fillRect(0,0,W,H);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+addEventListener('resize', resize); resize();
+
+const ease = x => { x = Math.max(0, Math.min(1, x)); return x*x*(3-2*x); };
+
+const taps = new Float32Array(12);
+let tapList = [], cyNow = 0;
+addEventListener('pointerdown', e => {
+  if (Math.hypot(e.clientX-W/2, e.clientY-cyNow) > R*1.3) return;
+  tapList.push({x:e.clientX, y:e.clientY, at:performance.now()});
+  if (tapList.length > 4) tapList.shift();
+});
+
+function render(t, target = null){
+  const bloom = ease((t-0.2)/3.8), scale = R*(0.06 + 0.94*ease(t/2.8));
+  const tilt = ease((t-5)/3.5), pitch = 0.52 + 0.34*tilt;
+  cyNow = CY - H*0.07*tilt;
+  // проход 1
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.viewport(0,0,cols,rows);
+  gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(P1.p);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  const u = P1.u;
+  gl.uniform1f(u.bloom,bloom); gl.uniform1f(u.yaw,t*0.32); gl.uniform1f(u.scale,scale);
+  gl.uniform1f(u.CY,cyNow); gl.uniform1f(u.pitch,pitch); gl.uniform1f(u.open,ease((t-4)/6)); gl.uniform1f(u.CELL,CELL); gl.uniform1f(u.CH,CH);
+  gl.uniform2f(u.size,W,H); gl.uniform2f(u.grid,cols,rows);
+  LAYERS.forEach(([count,len,wid,lift],layer)=>{
+    gl.uniform1f(u.layer,layer); gl.uniform1f(u.uCount,count);
+    gl.uniform1f(u.len,len); gl.uniform1f(u.wid,wid); gl.uniform1f(u.lift0,lift);
+    for (let i=0;i<count;i++){
+      gl.uniform1f(u.idx,i);
+      gl.drawElements(gl.TRIANGLES, inds.length, gl.UNSIGNED_SHORT, 0);
+    }
+  });
+  // проход 2
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+  gl.viewport(0,0,front.width,front.height);
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(P2.p);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad); gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, cellTex);
+  const q = P2.u;
+  gl.uniform1i(q.cells,0); gl.uniform1i(q.atlas,1);
+  gl.uniform2f(q.grid,cols,rows); gl.uniform2f(q.cellPx,cw,ch);
+  gl.uniform1f(q.screenH,front.height); gl.uniform1f(q.letters,[...WORD].length); gl.uniform1f(q.shades,SHADES);
+  gl.uniform1f(q.alpha, Math.min(1,t/0.6));
+  gl.uniform2f(q.center, W/2*DPR, (cyNow - 0.10*Math.sin(pitch)*scale)*DPR);
+  gl.uniform1f(q.dotR0, scale*DPR);
+  taps.fill(-1);
+  tapList.forEach((p,i) => taps.set([p.x*DPR, p.y*DPR, (performance.now()-p.at)/1000], i*3));
+  gl.uniform3fv(q['taps[0]'], taps);
+  gl.uniform1f(q.dpr, DPR);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+}
+
+function clearRose(){
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT);
+}
+
+// ---------- рассыпание: сами надписи плавно уносит ветром ----------
+const VS3 = `
+precision highp float;
+attribute vec4 a;            // клетка (x,y) и угол квадратика
+uniform vec2 cellPx, screen, center;
+uniform float age, radius, unit;
+varying vec2 tex;
+varying float alpha;
+float rnd(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233)))*43758.5453); }
+void main(){
+  vec2 cell = a.xy, corner = a.zw;
+  float r1 = rnd(cell), r2 = rnd(cell+17.0), r3 = rnd(cell+41.0);
+  vec2 home = (cell+0.5)*cellPx;
+  // волна идёт слева направо, у каждой буквы небольшая своя задержка
+  float side = clamp((home.x-center.x)/radius*0.5+0.5, 0.0, 1.0);
+  float delay = side*0.85 + r1*0.45;
+  float p = clamp((age-delay)/1.45, 0.0, 1.0);
+  float move = p*p;
+  vec2 pos = home;
+  pos.x += move*(45.0 + 110.0*r2)*unit + sin(p*5.0+r3*6.28)*9.0*p*unit;
+  pos.y += move*(r3-0.72)*110.0*unit + sin(p*6.0+r2*6.28)*7.0*p*unit;
+  pos += (corner-0.5)*cellPx*(1.0 - 0.45*p);
+  alpha = 1.0 - smoothstep(0.1, 1.0, p);
+  tex = vec2((cell.x+corner.x)*cellPx.x/screen.x, 1.0-(cell.y+corner.y)*cellPx.y/screen.y);
+  gl_Position = vec4(pos.x/screen.x*2.0-1.0, 1.0-pos.y/screen.y*2.0, 0.0, 1.0);
+}`;
+const FS3 = `
+precision highp float;
+uniform sampler2D shot;
+varying vec2 tex;
+varying float alpha;
+void main(){
+  vec4 c = texture2D(shot, tex);
+  // тёмная тень тает первой, чтобы не разлетаться "грязью"
+  float dim = 1.0 - smoothstep(0.08, 0.22, c.r);
+  gl_FragColor = c*alpha*mix(1.0, alpha*alpha*alpha, dim);
+}`;
+const P3 = program(VS3, FS3);
+const partBuf = gl.createBuffer();
+
+function shatter(){
+  const v = [], reach = R*1.8, cy = CY - H*0.07;
+  for (let y=0;y<rows;y++) for (let x=0;x<cols;x++){
+    if (Math.hypot((x+0.5)*CELL-W/2, (y+0.5)*CH-cy) > reach) continue;
+    for (const [i,j] of [[0,0],[1,0],[0,1],[0,1],[1,0],[1,1]]) v.push(x,y,i,j);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, partBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
+  partCount = v.length/4;
+}
+function dissolve(age){
+  render(BREAK+age, shotFbo);   // живой кадр вращающейся розы
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0,0,front.width,front.height);
+  gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.disable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.useProgram(P3.p);
+  gl.bindBuffer(gl.ARRAY_BUFFER, partBuf); gl.vertexAttribPointer(0,4,gl.FLOAT,false,0,0);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, shotTex);
+  const q = P3.u;
+  gl.uniform1i(q.shot,0); gl.uniform2f(q.cellPx,cw,ch); gl.uniform2f(q.screen,front.width,front.height);
+  gl.uniform2f(q.center,W/2*DPR,(CY-H*0.07)*DPR); gl.uniform1f(q.radius,R*DPR); gl.uniform1f(q.unit,DPR);
+  gl.uniform1f(q.age,age);
+  gl.drawArrays(gl.TRIANGLES,0,partCount);
+  gl.disable(gl.BLEND);
+}
+
+// ---------- фон с летящими лепестками ----------
+const dot = document.createElement('canvas'); dot.width = dot.height = 48;
+{ const d = dot.getContext('2d'), g = d.createRadialGradient(24,24,0,24,24,24);
+  g.addColorStop(0,'rgba(226,112,140,1)'); g.addColorStop(0.45,'rgba(226,112,140,.8)'); g.addColorStop(1,'rgba(226,112,140,0)');
+  d.fillStyle = g; d.fillRect(0,0,48,48); }
+const petals = Array.from({length:12}, ()=>({x:Math.random(), y:Math.random(), s:2+Math.random()*4,
+                                              v:.015+Math.random()*.03, ph:Math.random()*6}));
+function background(t, dt){
+  ctx.drawImage(bg,0,0,W,H);
+  ctx.globalAlpha = 0.5;
+  for (const p of petals){
+    p.y = (p.y + p.v*dt) % 1;
+    const s = p.s*1.6;
+    ctx.drawImage(dot, p.x*W + Math.sin(t+p.ph)*18 - s, p.y*H - s*0.7, s*2, s*1.4);
+  }
+  ctx.globalAlpha = 1;
+}
+
+const title = document.getElementById('title');
+let start = null, last = 0, shown = '';
+function frame(ms){
+  if (start===null) start = last = ms;
+  const dt = Math.min(0.05,(ms-last)/1000); last = ms;
+  const total = (ms-start)/1000, t = total % (END+PAUSE);
+
+  background(total, dt);
+  if (t < BREAK){ broken = false; render(t); }
+  else {
+    if (!broken){ shatter(); broken = true; }
+    dissolve(t-BREAK);
+  }
+  const text = TITLE.slice(0, Math.floor(total*9)) + ((total*2|0)%2 ? ' |' : '  ');
+  if (text !== shown) title.textContent = shown = text;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
